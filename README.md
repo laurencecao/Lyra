@@ -5,7 +5,7 @@ A 326M-parameter decoder-only Transformer trained from scratch on 6.4B tokens, o
 This repository contains the complete pipeline: data streaming, pretraining, supervised fine-tuning (SFT), and the custom terminal chat interface.
 
 **Model Weights:**
-- Base Model: [luka0x12/Lyra-326M](https://huggingface.co/luka0x12/Lyra-326M)
+- Base Model: [luka0x12/Lyra-326M-base](https://huggingface.co/luka0x12/Lyra-326M-base)
 - Instruct Model: [luka0x12/Lyra-326M-Instruct](https://huggingface.co/luka0x12/Lyra-326M-Instruct)
 
 ## The Build
