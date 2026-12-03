@@ -182,6 +182,17 @@ class WindowSource:
     def get_batch(self):
         b = self._hx.shape[0]
         starts = np.random.randint(0, self.n - self.bs - 1, size=(b, 1), dtype=np.int64)
+        return self.batch_at(starts)
+
+    def fixed_starts(self, n_batches, seed):
+        """Window starts for n_batches batches, drawn once from a private RNG so
+        every evaluation scores the same text and the training stream is untouched."""
+        rng = np.random.RandomState(seed)
+        b = self._hx.shape[0]
+        return [rng.randint(0, self.n - self.bs - 1, size=(b, 1)).astype(np.int64)
+                for _ in range(n_batches)]
+
+    def batch_at(self, starts):
         idx = starts + self._offs
         # zero-copy gather: write directly into the pinned memory's numpy view
         # instead of allocating an intermediate torch tensor via from_numpy
@@ -291,6 +302,8 @@ def main():
     p.add_argument("--tokens", type=float, default=0, help="token budget; overrides --epochs")
     p.add_argument("--max-steps", type=int, default=0)
     p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--eval-batches", type=int, default=8,
+                   help="validation batches per eval; the same fixed windows every time")
     p.add_argument("--log-every", type=int, default=20)
     p.add_argument("--checkpoint", choices=list(STRIDES), default="selective")
     p.add_argument("--no-compile", action="store_true")
@@ -325,6 +338,9 @@ def main():
     val_src = WindowSource(f"{args.data_dir}/val_ids.bin",
                            f"{args.data_dir}/val_mask.bin" if masked else None,
                            args.block_size, args.batch_size, device)
+    # random windows made val loss move with the sample as well as the model, so
+    # best.pt could be picked on noise: score the same windows at every eval
+    val_starts = val_src.fixed_starts(args.eval_batches, seed=1234)
 
     if args.max_steps > 0:
         max_steps = args.max_steps
@@ -385,14 +401,14 @@ def main():
     signal.signal(signal.SIGINT, interrupt)
 
     @torch.no_grad()
-    def evaluate(n=8):
+    def evaluate():
         # eager module: flipping train/eval on a compiled one makes dynamo build
         # a second graph and re-guard the training graph on the way back
         raw = raw_model(model)
         raw.eval()
         tot, cnt = 0.0, 0
-        for _ in range(n):
-            x, y, m = val_src.get_batch()
+        for starts in val_starts:
+            x, y, m = val_src.batch_at(starts)
             with amp:
                 lg, _ = raw(x)
             k = int(m.sum()) if m is not None else y.numel()
