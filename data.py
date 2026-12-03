@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -312,6 +313,7 @@ def main():
                     for w in writers.values():
                         w.flush()
                     save_state(state_path, state)
+                    saved_at = written()
                     wait = min(60, 2 ** retries)
                     pbar.write(f"[{name}] stream error ({type(exc).__name__}), "
                                f"retry {retries}/{MAX_RETRIES} in {wait}s")
@@ -353,7 +355,7 @@ def main():
           (f" + {ids_gb:.1f} GB mask" if state["write_mask"] else " (no mask files)"))
     print("\nNext: back up the old SFT checkpoints, then pretrain WITHOUT --resume:")
     print("  python train.py --preset medium --batch-size 4 --accum-steps 8 \\")
-    print(f"      --lr 6e-4 --epochs 1 --eval-every 500 --checkpoint selective --data-dir {out}")
+    print(f"      --lr 6e-4 --epochs 1 --eval-every 500 --checkpoint selective --data-dir {shlex.quote(str(out))}")
     print("=" * 72)
 
 

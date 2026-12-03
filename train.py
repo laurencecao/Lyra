@@ -351,6 +351,8 @@ def main():
     p.add_argument("--resume", action="store_true")
     p.add_argument("--bench", action="store_true")
     args = p.parse_args()
+    if args.eval_batches < 1:
+        p.error("--eval-batches must be at least 1")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(1337)
