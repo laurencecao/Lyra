@@ -266,6 +266,13 @@ def main():
 
     t0 = time.time()
     base_total = sum(w.n for w in writers.values())
+
+    # w.n counts tokens already on disk and never goes back down, so comparing it
+    # with CHUNK_TOKENS stays true after the first 4M tokens and the state file
+    # was rewritten after every document. Save after ~4M *new* tokens instead.
+    def written():
+        return sum(w.n + len(w.buf) for w in writers.values())
+    saved_at = written()
     pbar = tqdm(total=int(args.tokens), initial=base_total, unit="tok", unit_scale=True,
                 desc="tokenizing", smoothing=0.05)
     try:
@@ -287,10 +294,11 @@ def main():
                             pbar.update(writers["train"].n + writers["val"].n - before)
                         else:
                             st["docs"] += 1   # skipped rows still advance the stream
-                        if writers["train"].n >= CHUNK_TOKENS or writers["val"].n >= CHUNK_TOKENS:
+                        if written() - saved_at >= CHUNK_TOKENS:
                             for w in writers.values():
                                 w.flush()
                             save_state(state_path, state)
+                            saved_at = written()
                         if st["train"] + st["val"] >= target:
                             break
                     break
@@ -345,7 +353,7 @@ def main():
           (f" + {ids_gb:.1f} GB mask" if state["write_mask"] else " (no mask files)"))
     print("\nNext: back up the old SFT checkpoints, then pretrain WITHOUT --resume:")
     print("  python train.py --preset medium --batch-size 4 --accum-steps 8 \\")
-    print("      --lr 6e-4 --epochs 1 --eval-every 500 --gradient-checkpointing")
+    print(f"      --lr 6e-4 --epochs 1 --eval-every 500 --checkpoint selective --data-dir {out}")
     print("=" * 72)
 
 
