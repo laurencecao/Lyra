@@ -26,13 +26,27 @@ from pathlib import Path
 
 import numpy as np
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+_ALLOC_CONF = (os.environ.get("PYTORCH_ALLOC_CONF")
+               or os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+               or "expandable_segments:True")
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = _ALLOC_CONF
+os.environ["PYTORCH_ALLOC_CONF"] = _ALLOC_CONF
 
 import torch
 import torch.nn.functional as F
 
-torch.backends.cuda.matmul.allow_tf32 = True
-torch.backends.cudnn.allow_tf32 = True
+try:  # torch >= 2.9 warns about the old allocator variable; only CUDA init reads it
+    if tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 9):
+        os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+except Exception:
+    pass
+
+try:
+    torch.backends.cuda.matmul.fp32_precision = "tf32"
+    torch.backends.cudnn.conv.fp32_precision = "tf32"
+except Exception:
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 torch.backends.cuda.enable_flash_sdp(True)
 torch.backends.cuda.enable_mem_efficient_sdp(True)
 torch.backends.cuda.enable_math_sdp(False)
@@ -47,6 +61,15 @@ def bg(n): return f"\033[48;5;{n}m"
 VIOLET, INK, DIMINK, FAINT = 99, 252, 244, 240
 GREEN, YELLOW, RED, PANEL = 77, 214, 196, 238
 STRIDES = {"none": 0, "selective": 2, "full": 1}
+
+# SFT presets. Tokens per optimizer step stays at 8,192 (= micro-tokens x accum),
+# so the LR keeps its meaning; a bigger card takes it in one micro-batch.
+SFT_HW = {
+    "3060ti":  dict(micro_tokens=2048, accum_steps=4),
+    "5090":    dict(micro_tokens=8192, accum_steps=1),
+    "a100-40": dict(micro_tokens=8192, accum_steps=1),
+    "a100-80": dict(micro_tokens=8192, accum_steps=1),
+}
 # must match sft_data.py: snapping to these ceilings gives six static shapes
 BUCKETS = (128, 256, 384, 512, 768, 1024)
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
@@ -284,9 +307,11 @@ def main():
     p.add_argument("--base", default="checkpoints/pretrain/best.pt")
     p.add_argument("--ckpt-dir", default="checkpoints/instruct")
     # 2048 not 4096: SFT adds masked-CE temporaries on top of the pretrain
-    # footprint, and full checkpointing is the only stride proven on this card
-    p.add_argument("--micro-tokens", type=int, default=2048)
-    p.add_argument("--accum-steps", type=int, default=4)
+    # footprint, and full checkpointing is the only stride proven on this card.
+    # --hw raises micro-tokens and drops accumulation; tokens/step stays 8192.
+    p.add_argument("--hw", choices=sorted(SFT_HW), default=None)
+    p.add_argument("--micro-tokens", type=int, default=None)
+    p.add_argument("--accum-steps", type=int, default=None)
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--epochs", type=float, default=3.0)
     p.add_argument("--max-steps", type=int, default=0)
@@ -298,6 +323,12 @@ def main():
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=1337)
     args = p.parse_args()
+
+    base = SFT_HW.get(args.hw, dict(micro_tokens=2048, accum_steps=4))
+    args.micro_tokens = args.micro_tokens if args.micro_tokens is not None else base["micro_tokens"]
+    args.accum_steps = args.accum_steps if args.accum_steps is not None else base["accum_steps"]
+    if args.micro_tokens < 256 or args.accum_steps < 1:
+        p.error("--micro-tokens must be >= 256 and --accum-steps >= 1")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)

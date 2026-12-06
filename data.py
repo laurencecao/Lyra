@@ -8,7 +8,9 @@ Documents are joined with EOS; every position is a training target.
 Chat markers and assistant-only masking belong to phase 2 (SFT), not here.
 """
 import argparse
+import itertools
 import json
+import multiprocessing as mp
 import os
 import random
 import re
@@ -40,9 +42,17 @@ SOURCES = [
      "config": "cosmopedia-v2", "field": "text", "budget": 600_000_000},
     {"name": "python-edu", "repo": "HuggingFaceTB/smollm-corpus",
      "config": "python-edu", "field": "text", "budget": 300_000_000},
+    # No hub config name and no streaming path: only reachable through
+    # --local-dir, where the shards are json.gz files we convert to parquet
+    # ourselves (scripts/fetch_codeparrot.py). python-edu alone carries only
+    # ~0.2B tokens, so the code share of a 6.4B run needs a second corpus.
+    {"name": "codeparrot-clean", "repo": "codeparrot/codeparrot-clean",
+     "config": "codeparrot-clean", "field": "content", "budget": 500_000_000},
 ]
 
 CHUNK_TOKENS = 4_000_000     # flush every ~4M tokens: 16MB ids buffer, bounded RAM
+DOC_BATCH = 256              # documents per stream read; feeds the tokenizer pool
+WORK_CHUNK = 32              # documents per pool task: one IPC round-trip per 32 docs
 TOK_SAMPLE_DOCS = 50_000     # documents held back to train the tokenizer on
 TOK_SAMPLE_CHARS = 4_000     # per-doc cap keeps the SP corpus near 200MB
 MIN_DOC_CHARS = 200          # web scrapings shorter than this are navigation noise
@@ -83,6 +93,28 @@ class Tokenizer:
     @property
     def assistant_token_id(self):
         return SPECIAL_TOKENS["<|assistant|>"]
+
+
+def encode_text(tok, text):
+    """Document -> ids with the EOS appended. One definition for both the serial
+    path and the pool workers, so the two cannot drift apart."""
+    ids = tok.encode(text)
+    ids.append(tok.eos_token_id)
+    return ids
+
+
+_WORKER_TOK = None
+
+
+def _worker_init(model_path):
+    # each process owns a Tokenizer: SentencePieceProcessor is not thread-safe,
+    # and fork-based processes sidestep the GIL entirely
+    global _WORKER_TOK
+    _WORKER_TOK = Tokenizer(model_path)
+
+
+def _worker_encode(texts):
+    return [encode_text(_WORKER_TOK, t) for t in texts]
 
 
 class BinWriter:
@@ -130,7 +162,51 @@ class BinWriter:
             self.f_mask.close()
 
 
-def open_stream(src, skip):
+def local_shards(local_dir, src):
+    """Parquet shards for one source, in the same order the Hub stream yields them."""
+    tag = src["repo"].replace("/", "--") + "__" + src["config"]
+    return sorted((Path(local_dir) / tag).glob("*.parquet"))
+
+
+def iter_local(files, field, skip):
+    """Yield rows from local shards, resuming at global row skip."""
+    import pyarrow.parquet as pq
+
+    remaining = skip
+    for path in files:
+        pf = pq.ParquetFile(path)
+        n = pf.metadata.num_rows
+        if remaining >= n:
+            remaining -= n
+            continue
+        if field not in pf.schema_arrow.names:
+            # pyarrow yields zero-column batches for an unknown name and the caller's
+            # batch.column(0) then dies with a bare IndexError after 9 x 60 s retries.
+            # python-edu on the mirror is metadata-only (blob_id/repo_name/path/score),
+            # which is exactly this failure; fail loud and name the reason.
+            raise SystemExit(
+                "[data] %s has no %r column (columns: %s)"
+                % (path.name, field, ", ".join(pf.schema_arrow.names)))
+        for batch in pf.iter_batches(batch_size=1024, columns=[field]):
+            values = batch.column(0).to_pylist()
+            if remaining:
+                if remaining >= len(values):
+                    remaining -= len(values)
+                    continue
+                values = values[remaining:]
+                remaining = 0
+            for v in values:
+                yield {field: v}
+
+
+def open_stream(src, skip, local_dir=None):
+    if local_dir:
+        files = local_shards(local_dir, src)
+        if not files:
+            raise SystemExit("[data] no parquet shards under %s for %s"
+                             " (run scripts/fetch_parquet.py first)"
+                             % (local_dir, src["name"]))
+        return iter_local(files, src["field"], skip)
     ds = load_dataset(src["repo"], name=src["config"], split="train", streaming=True)
     if skip:
         ds = ds.skip(skip)
@@ -177,6 +253,17 @@ def main():
                    help="skip the all-ones mask files (needs a train.py that defaults to ones)")
     ap.add_argument("--fresh", action="store_true", help="ignore saved progress")
     ap.add_argument("--force", action="store_true", help="allow overwriting existing binaries")
+    ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1),
+                    help="tokenizer processes; output is byte-identical to --workers 1")
+    ap.add_argument("--local-dir", default=None,
+                    help="read parquet shards from this directory instead of streaming the "
+                         "Hub (same order and byte-identical output; the fix for a mirror "
+                         "that throttles range reads)")
+    ap.add_argument("--budgets", default=None,
+                    help="explicit per-source budgets as a comma list in B (same order as "
+                         "SOURCES). Overrides the proportional scale, which assumes every "
+                         "source can supply its share -- fineweb-edu sample-10BT tops out "
+                         "near 3.8B tokens and python-edu near 0.2B, so 6.4B needs re-splitting")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -185,8 +272,15 @@ def main():
     tok_path = out / "tok.model"
     corpus_path = out / "tok_corpus.txt"
 
-    scale = args.tokens / sum(s["budget"] for s in SOURCES)
-    sources = [dict(s, budget=int(s["budget"] * scale)) for s in SOURCES]
+    if args.budgets:
+        vals = [float(x) * 1e9 for x in args.budgets.split(",")]
+        if len(vals) != len(SOURCES):
+            raise SystemExit("--budgets needs %d comma-separated values, got %d"
+                             % (len(SOURCES), len(vals)))
+        sources = [dict(s, budget=int(v)) for s, v in zip(SOURCES, vals)]
+    else:
+        scale = args.tokens / sum(s["budget"] for s in SOURCES)
+        sources = [dict(s, budget=int(s["budget"] * scale)) for s in SOURCES]
 
     state = None if args.fresh else load_state(state_path)
     if state is None:
@@ -199,6 +293,10 @@ def main():
                  "sources": {s["name"]: {"docs": 0, "train": 0, "val": 0} for s in sources}}
     elif state["vocab_size"] != args.vocab_size:
         raise SystemExit("saved progress used a different --vocab-size; use --fresh to restart")
+    # A source added after the state file was written has no counter yet; give
+    # it a zeroed one instead of a KeyError halfway through the run.
+    for s in sources:
+        state["sources"].setdefault(s["name"], {"docs": 0, "train": 0, "val": 0})
 
     print("=" * 72)
     print("RAVENTH PRETRAIN DATA")
@@ -207,6 +305,8 @@ def main():
         print(f"  {s['name']:<16} {s['budget']/1e9:>5.2f}B  {s['repo']} [{s['config']}]")
     print(f"  target total     {args.tokens/1e9:>5.2f}B tokens   vocab {args.vocab_size}")
     print(f"  output           {out.resolve()}")
+    if args.local_dir:
+        print(f"  shards           {Path(args.local_dir).resolve()} (local parquet)")
     print("=" * 72)
 
     writers = {
@@ -265,6 +365,32 @@ def main():
         w.flush()
     save_state(state_path, state)
 
+    def write_meta(complete=False):
+        """meta.json is what train.py opens first, so write it as soon as the
+        tokenizer exists and refresh it with every state save. Waiting until the
+        end made a half-built corpus impossible to smoke-test: 20M good tokens on
+        disk and train.py would still die on a missing file."""
+        meta = {
+            "vocab_size": tok.vocab_size,
+            "train_tokens": writers["train"].n,
+            "val_tokens": writers["val"].n,
+            "phase": "pretrain",
+            "masked": False,
+            "block_size_hint": 1024,
+            "complete": complete,
+            "sources": {s["name"]: state["sources"][s["name"]] for s in sources},
+        }
+        tmp = out / "meta.json.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        os.replace(tmp, out / "meta.json")
+
+    pool = None
+    if args.workers > 1:
+        # fork after the tokenizer exists: every worker loads the same model file
+        pool = mp.Pool(args.workers, initializer=_worker_init, initargs=(str(tok_path),))
+        print(f"[tok] {args.workers} tokenizer processes")
+
     t0 = time.time()
     base_total = sum(w.n for w in writers.values())
 
@@ -286,19 +412,40 @@ def main():
             retries = 0
             while st["train"] + st["val"] < target:
                 try:
-                    it = open_stream(src, st["docs"])
-                    for row in it:
-                        text = (row.get(src["field"]) or "").strip()
-                        if len(text) >= MIN_DOC_CHARS:
-                            before = writers["train"].n + writers["val"].n
-                            consume(name, text)
-                            pbar.update(writers["train"].n + writers["val"].n - before)
+                    it = open_stream(src, st["docs"], args.local_dir)
+                    while st["train"] + st["val"] < target:
+                        rows = list(itertools.islice(it, DOC_BATCH))
+                        if not rows:
+                            break
+                        texts = [(row.get(src["field"]) or "").strip() for row in rows]
+                        keep = [t for t in texts if len(t) >= MIN_DOC_CHARS]
+                        if pool is not None and keep:
+                            chunks = [keep[i:i + WORK_CHUNK]
+                                      for i in range(0, len(keep), WORK_CHUNK)]
+                            encoded = [ids for part in pool.map(_worker_encode, chunks)
+                                       for ids in part]
                         else:
+                            encoded = [encode_text(tok, t) for t in keep]
+                        before = writers["train"].n + writers["val"].n
+                        k = 0
+                        for text in texts:
+                            if len(text) >= MIN_DOC_CHARS:
+                                ids = encoded[k]
+                                k += 1
+                                # val split is positional, exactly like consume():
+                                # the 200th, 400th, ... document is held out
+                                split = "val" if st["docs"] % VAL_EVERY == 0 else "train"
+                                writers[split].add(ids)
+                                st[split] += len(ids)
                             st["docs"] += 1   # skipped rows still advance the stream
+                            if st["train"] + st["val"] >= target:
+                                break
+                        pbar.update(writers["train"].n + writers["val"].n - before)
                         if written() - saved_at >= CHUNK_TOKENS:
                             for w in writers.values():
                                 w.flush()
                             save_state(state_path, state)
+                            write_meta()
                             saved_at = written()
                         if st["train"] + st["val"] >= target:
                             break
@@ -324,23 +471,16 @@ def main():
         print("\n[data] interrupted, saving progress...")
     finally:
         pbar.close()
+        if pool is not None:
+            pool.terminate()
+            pool.close()
         for w in writers.values():
             w.close()
         save_state(state_path, state)
 
     train_tokens = writers["train"].n
     val_tokens = writers["val"].n
-    meta = {
-        "vocab_size": tok.vocab_size,
-        "train_tokens": train_tokens,
-        "val_tokens": val_tokens,
-        "phase": "pretrain",
-        "masked": False,
-        "block_size_hint": 1024,
-        "sources": {s["name"]: state["sources"][s["name"]] for s in sources},
-    }
-    with open(out / "meta.json", "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
+    write_meta(complete=True)
 
     elapsed = time.time() - t0
     print("\n" + "=" * 72)

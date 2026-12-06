@@ -54,6 +54,30 @@ pip install torch sentencepiece safetensors numpy
 python chat.py
 ```
 
+## Bigger GPUs (RTX 5090 / A100)
+
+The training code is card-agnostic; only the launch configuration is not. On a
+32 GB card the batch is the lever: micro-batch 32 with no accumulation, same
+32,768 tokens per optimizer step, same learning rate.
+
+```bash
+./scripts/setup_env.sh            # venv + torch cu128 + preflight
+./scripts/fetch_parquet.py --dest ../parquet   # optional: 43 GB of shards, aria2 -x8
+PARQUET_DIR=../parquet ./scripts/build_data.sh # 6.4B tokens, ~30 min from local shards
+./scripts/bench.sh                # sweep batch x checkpointing, print the fastest row
+./scripts/train_5090.sh           # batch 32, accum 1, lr 6e-4
+```
+
+Streaming the Hub through hf-mirror moves 0.5-0.9 MB/s per stream, because every
+read is an HTTP range request; the same parquet over `aria2c -x8 -s8` measured
+26-75 MB/s on the same host. `--local-dir` reads the pre-fetched shards with
+pyarrow at disk speed (~3.9M tokens/s with 16 tokenizer workers here), in the same
+order and with byte-identical output, so a slow mirror stops being the bottleneck.
+
+sm_120 (RTX 50) needs torch >= 2.7 on CUDA 12.8; `scripts/doctor.py` fails fast
+with the install command when the wheel has no kernel for the card, instead of
+dying at the first matmul. Full notes: [docs/5090.md](docs/5090.md).
+
 ## The Failure Ledger
 
 Building a training pipeline from scratch on constrained hardware means hitting every edge case in PyTorch. The `docs/architecture.md` file contains a detailed ledger of the 9 major bugs encountered during this project, including:
