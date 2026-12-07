@@ -268,6 +268,12 @@ def main():
     ap.add_argument("--weight", nargs="*", default=[], metavar="NAME=N",
                     help="override repeat count, e.g. --weight lyra=8")
     ap.add_argument("--seed", type=int, default=1337)
+    # fast paths: a smoke corpus is a few hundred examples, not the 70k mix. Both
+    # flags only shrink the build; nothing downstream can tell the difference.
+    ap.add_argument("--max-examples", type=int, default=0,
+                    help="global cap on kept examples (0 = use the per-source caps)")
+    ap.add_argument("--only", nargs="*", default=[],
+                    help="build from these sources only (names as printed above)")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -302,7 +308,12 @@ def main():
         match[0]["weight"] = max(1, int(val))
 
     active = []
-    for s in SOURCES:
+    if args.only:
+        unknown = [n for n in args.only if n not in {s["name"] for s in SOURCES}]
+        if unknown:
+            raise SystemExit(f"--only: unknown source(s) {unknown}")
+        active = [s for s in SOURCES if s["name"] in args.only]
+    for s in ([] if args.only else SOURCES):
         on = s["enabled"]
         if s["name"] in args.enable:
             on = True
@@ -336,6 +347,8 @@ def main():
                                          split=s["split"], streaming=True))
             for row in tqdm(rows, desc=name, unit="ex"):
                 if kept >= s["cap"]:
+                    break
+                if args.max_examples and len(examples) >= args.max_examples:
                     break
                 if not isinstance(row, dict):
                     dropped["not_dict"] += 1
@@ -383,6 +396,9 @@ def main():
         if kept == 0 and first_shape:
             print(f"[{name}] nothing matched schema {s['schema']!r}; "
                   f"first row keys: {first_shape}")
+        if args.max_examples and len(examples) >= args.max_examples:
+            print(f"[limit] stopped at {len(examples)} examples (--max-examples)")
+            break
 
     if not examples:
         raise SystemExit("no examples survived filtering")

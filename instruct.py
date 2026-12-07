@@ -26,6 +26,14 @@ from pathlib import Path
 
 import numpy as np
 
+# Imported before torch on purpose, same reason as train.py: Comet reads the
+# environment at import time and warns if torch got there first. A missing
+# package is not an error — the tracker degrades to a no-op.
+try:
+    import comet_ml  # noqa: F401
+except Exception:
+    comet_ml = None
+
 _ALLOC_CONF = (os.environ.get("PYTORCH_ALLOC_CONF")
                or os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
                or "expandable_segments:True")
@@ -53,6 +61,275 @@ torch.backends.cuda.enable_math_sdp(False)
 
 from data import Tokenizer, SPECIAL_TOKENS
 from model import GPT, GPTConfig
+
+
+def _comet_configured():
+    """A key in the env or in ~/.comet.config turns logging on; offline mode
+    needs no key because the zip is uploaded later. Same rule as train.py."""
+    if os.environ.get("COMET_MODE") == "offline":
+        return True
+    if os.environ.get("COMET_API_KEY"):
+        return True
+    try:
+        from comet_ml.config import get_config
+        return bool(get_config("comet.api_key"))
+    except Exception:
+        return False
+
+
+class SftCometTracker:
+    """Comet ML logging for SFT, on by default whenever a key is present.
+
+    Three rules, all of them about not letting telemetry cost a run:
+      - no comet_ml, no key -> print one line and carry on locally;
+      - any SDK error disables it once instead of raising into the loop;
+      - training points are sampled (--comet-every), eval points always land.
+
+    A separate class from train.py's on purpose: SFT's loss is masked, so every
+    token count has to be reported twice (all positions vs supervised ones), and
+    the batch geometry changes with the length bucket — neither of which the
+    pretraining tracker knows about.
+    """
+
+    def __init__(self, args, cfg, params, meta, base_info, total, warmup,
+                 device, val_base=None, bucket_counts=None):
+        self.exp, self.every = None, max(1, args.comet_every)
+        self.t0 = time.time()
+        if args.no_comet:
+            print("[comet] disabled by --no-comet")
+            return
+        if comet_ml is None:
+            print("[comet] comet_ml not installed; logging stays local "
+                  "(pip install comet_ml)")
+            return
+        if not _comet_configured():
+            print("[comet] no API key in COMET_API_KEY or ~/.comet.config; "
+                  "logging stays local")
+            return
+        name = args.comet_name or (f"sft-{args.hw or 'custom'}"
+                                   f"-mt{args.micro_tokens}a{args.accum_steps}"
+                                   f"-{time.strftime('%m%d-%H%M')}")
+        kw = dict(project_name=args.comet_project, auto_metric_logging=False,
+                  auto_param_logging=False, parse_args=False,
+                  auto_output_logging="simple")
+        if args.comet_workspace:
+            kw["workspace"] = args.comet_workspace
+        offline_dir = os.environ.get("COMET_OFFLINE_DIRECTORY")
+        if not offline_dir and os.environ.get("COMET_MODE") == "offline":
+            offline_dir = "offline"
+        exp_cls = comet_ml.Experiment
+        if offline_dir:
+            exp_cls = getattr(comet_ml, "OfflineExperiment", comet_ml.Experiment)
+            kw["offline_directory"] = offline_dir
+        try:
+            self.exp = exp_cls(**kw)
+            self.exp.set_name(name)
+            if args.comet_tags:
+                self.exp.add_tags([t.strip() for t in args.comet_tags.split(",") if t.strip()])
+            gpu = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
+            # --- what the run is ---------------------------------------------
+            self.exp.log_parameters({
+                "phase": "sft", "designation": meta.get("designation", ""),
+                "hw": str(args.hw), "micro_tokens": args.micro_tokens,
+                "accum_steps": args.accum_steps,
+                "tokens_per_step": args.micro_tokens * args.accum_steps,
+                "checkpoint": args.checkpoint, "compile": not args.no_compile,
+                "lr": args.lr, "min_lr": args.lr / 10, "epochs": args.epochs,
+                "max_steps": total, "warmup": warmup,
+                "warmup_frac": args.warmup_frac, "eval_every": args.eval_every,
+                "eval_batches": args.eval_batches, "log_every": args.log_every,
+                "comet_every": args.comet_every,
+                "comet_layer_every": args.comet_layer_every, "seed": args.seed,
+                "params": params, "n_layer": cfg.n_layer, "n_embd": cfg.n_embd,
+                "n_head": cfg.n_head, "vocab_size": cfg.vocab_size,
+                "block_size_cfg": cfg.block_size,
+                "block_size_data": meta.get("block_size"),
+                "masked": bool(meta.get("masked")),
+            })
+            # --- where it starts from ----------------------------------------
+            base_params = {
+                "base_path": args.base,
+                "base_step": base_info.get("step"),
+                "base_phase": base_info.get("phase", "pretrain"),
+                "base_val": base_info.get("best_val"),
+                "val_base": val_base,
+            }
+            self.exp.log_parameters({k: v for k, v in base_params.items()
+                                     if v is not None})
+            # --- the corpus ---------------------------------------------------
+            train_ex = meta.get("train_examples") or 0
+            val_ex = meta.get("val_examples") or 0
+            train_tok = meta.get("train_tokens") or 0
+            asst_tok = meta.get("train_assistant_tokens") or 0
+            data_params = {
+                "train_examples": train_ex, "val_examples": val_ex,
+                "train_tokens": train_tok,
+                "train_assistant_tokens": asst_tok,
+                "val_tokens": meta.get("val_tokens"),
+                "val_assistant_tokens": meta.get("val_assistant_tokens"),
+                "assistant_frac": round(asst_tok / train_tok, 5) if train_tok else None,
+                "tokenizer_from": meta.get("tokenizer_from", ""),
+            }
+            self.exp.log_parameters({k: v for k, v in data_params.items()
+                                     if v is not None})
+            for src in (meta.get("sources") or {}).items():
+                sname, sdata = src
+                if isinstance(sdata, dict):
+                    self.exp.log_parameter(f"src_{sname}_kept", sdata.get("kept"))
+                    self.exp.log_parameter(f"share_{sname}",
+                                           round(float(sdata.get("share") or 0), 4))
+            for w in (meta.get("buckets") or []):
+                self.exp.log_parameter(f"bucket_{w}", int((bucket_counts or {}).get(w, 0)))
+            others = {
+                "gpu": gpu, "torch": torch.__version__, "cuda": str(torch.version.cuda),
+                "hostname": os.uname().nodename, "cpu_count": os.cpu_count(),
+                "dtype": "bf16-autocast", "data_dir": args.data_dir,
+                "ckpt_dir": args.ckpt_dir,
+                "gpu_total_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 2)
+                if device.type == "cuda" else 0.0,
+            }
+            try:
+                others["driver"] = open("/proc/driver/nvidia/version").readline().strip()
+            except OSError:
+                pass
+            self.exp.log_others({k: str(v) for k, v in others.items()})
+            self.exp.log_system_info("run.command", " ".join(sys.argv))
+            print(f"[comet] logging to {args.comet_project}/{name}")
+        except Exception as e:  # noqa: BLE001 - telemetry must not stop training
+            print(f"[comet] unavailable ({type(e).__name__}: {e}); logging stays local")
+            self.exp = None
+
+    @property
+    def on(self):
+        return self.exp is not None
+
+    def _kill(self, e):
+        print(f"[comet] disabled after error ({type(e).__name__}: {e})")
+        self.exp = None
+
+    def metrics(self, step, force=False, **vals):
+        if self.exp is None:
+            return
+        if not force and step % self.every:
+            return
+        try:
+            self.exp.log_metrics({k: float(v) for k, v in vals.items() if v is not None},
+                                 step=int(step))
+        except Exception as e:  # noqa: BLE001
+            self._kill(e)
+
+    def text(self, label, body):
+        if self.exp is None:
+            return
+        try:
+            self.exp.log_text(body, metadata={"label": label})
+        except Exception:
+            try:
+                self.exp.log_other(label, body[:4000])
+            except Exception as e:  # noqa: BLE001
+                self._kill(e)
+
+    def layer_series(self, step, prefix, tensors):
+        """One metric per tensor under a shared prefix so Comet draws one chart."""
+        if self.exp is None or not tensors:
+            return
+        try:
+            self.exp.log_metrics({k: float(v) for k, v in tensors.items()},
+                                 prefix=prefix, step=int(step))
+        except Exception as e:  # noqa: BLE001
+            self._kill(e)
+
+    def hist(self, step, name, values):
+        if self.exp is None or not values:
+            return
+        try:
+            self.exp.log_histogram_3d([float(v) for v in values], name=name, step=int(step))
+        except Exception as e:  # noqa: BLE001
+            self._kill(e)
+
+    def param(self, key, value):
+        if self.exp is None or value is None:
+            return
+        try:
+            self.exp.log_parameter(key, value)
+        except Exception as e:  # noqa: BLE001
+            self._kill(e)
+
+    def code(self, path):
+        if self.exp is None:
+            return
+        try:
+            self.exp.log_code(path)
+        except Exception:
+            pass
+
+    def asset(self, path, name=None):
+        if self.exp is None or not os.path.exists(path):
+            return
+        try:
+            self.exp.log_asset(path, file_name=name or os.path.basename(path))
+        except Exception:
+            pass
+
+    def wall(self):
+        return time.time() - self.t0
+
+    def end(self):
+        if self.exp is not None:
+            try:
+                self.exp.end()
+            except Exception:
+                pass
+            self.exp = None
+
+
+def layer_norms(model, kind="grad"):
+    """Per-tensor L2 norm keyed by a short layer name (same key shape as train.py,
+    so an SFT chart sits next to the pretraining one without renaming)."""
+    out = {}
+    for name, prm in model.named_parameters():
+        t = prm.grad if kind == "grad" else prm.data
+        if t is None:
+            continue
+        short = (name.replace("blocks.", "b").replace("transformer.", "")
+                 .replace(".weight", "").replace(".bias", ".b"))
+        out[short] = round(float(t.detach().norm()), 6)
+    return out
+
+
+def raw_model(m):
+    return getattr(m, "_orig_mod", m)
+
+
+def preview_text(dataset, tok, meta, n=3):
+    """A few training examples exactly as the model sees them: markers named and
+    supervised spans listed, so a mask bug is visible in the experiment on day
+    one instead of being inferred from a loss curve on day three."""
+    names = {SPECIAL_TOKENS["<|user|>"]: "\n<|user|>",
+             SPECIAL_TOKENS["<|assistant|>"]: "\n<|assistant|>",
+             SPECIAL_TOKENS["<eos>"]: "<eos>"}
+    n_special = len(SPECIAL_TOKENS)
+    out = [f"vocab {tok.vocab_size} · masked {meta.get('masked')} · "
+           f"block {meta.get('block_size')} · train {meta.get('train_examples')} ex"]
+    for i in range(min(n, len(dataset))):
+        ids, mask = dataset.get(i)
+        parts, runs, cur, start = [], [], None, 0
+        for j in range(len(ids)):
+            t, mv = int(ids[j]), int(mask[j])
+            parts.append(names.get(t) or tok.sp.id_to_piece(t - n_special))
+            if mv != cur:
+                if cur is not None:
+                    runs.append((cur, start, j - 1))
+                cur, start = mv, j
+        if cur is not None:
+            runs.append((cur, start, len(ids) - 1))
+        body = "".join(parts).replace("\u2581", " ")
+        sup = [f"{a}-{b}" for v, a, b in runs if v == 1]
+        out.append(f"\n--- example {i} · {len(ids)} tokens · "
+                   f"supervised {int(mask.sum())} · loss spans {', '.join(sup) or 'NONE'}"
+                   f"\n{body[:1500]}")
+    return "\n".join(out)
+
 
 RESET = "\033[0m"; BOLD = "\033[1m"
 def fg(n): return f"\033[38;5;{n}m"
@@ -226,6 +503,7 @@ class BatchBuilder:
         (hx, hy, hm), (dx, dy, dm) = self._buf(b, width)
         hx.zero_(); hy.zero_(); hm.zero_()
         hxn, hyn, hmn = hx.numpy(), hy.numpy(), hm.numpy()
+        valid = sup = 0
         for j, i in enumerate(rows):
             ids, mask = self.ds.get(i)
             n = len(ids)
@@ -233,10 +511,16 @@ class BatchBuilder:
             hxn[j, :n - 1] = ids[:-1]
             hyn[j, :n - 1] = ids[1:]
             hmn[j, :n - 1] = mask[1:]
+            valid += n - 1
+            sup += int(mask[1:].sum())
         dx.copy_(hx, non_blocking=True)
         dy.copy_(hy, non_blocking=True)
         dm.copy_(hm, non_blocking=True)
-        return dx, dy, dm
+        # geometry, so the log can separate "the batch got wider" from "the model
+        # got worse": a bucket mix shift moves the mean loss on its own
+        stats = {"rows": b, "width": width, "valid": valid, "sup": sup,
+                 "slots": b * width}
+        return dx, dy, dm, stats
 
 
 def ce_loss(logits, targets, mask, chunk=1024):
@@ -322,6 +606,19 @@ def main():
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=1337)
+    p.add_argument("--eval-batches", type=int, default=12,
+                   help="validation batches per eval; raise it for the real run")
+    p.add_argument("--no-comet", action="store_true",
+                   help="disable Comet ML (default: on when a key is present)")
+    p.add_argument("--comet-project", default=os.environ.get("COMET_PROJECT", "lyra"))
+    p.add_argument("--comet-workspace", default=os.environ.get("COMET_WORKSPACE", ""))
+    p.add_argument("--comet-name", default=os.environ.get("COMET_NAME", ""),
+                   help="experiment name; default sft-<hw>-mt<micro>a<accum>-<time>")
+    p.add_argument("--comet-tags", default=os.environ.get("COMET_TAGS", ""))
+    p.add_argument("--comet-every", type=int, default=10,
+                   help="one training point per N optimizer steps (eval always logs)")
+    p.add_argument("--comet-layer-every", type=int, default=50,
+                   help="one per-layer grad/weight snapshot per N steps")
     args = p.parse_args()
 
     base = SFT_HW.get(args.hw, dict(micro_tokens=2048, accum_steps=4))
@@ -346,9 +643,18 @@ def main():
         raise SystemExit(f"vocab mismatch: base {cfg.vocab_size} vs data {meta['vocab_size']}. "
                          "SFT must reuse the pretrain tokenizer.")
 
+    if int(meta.get("block_size") or cfg.block_size) > cfg.block_size:
+        raise SystemExit(f"corpus block_size {meta.get('block_size')} > model block_size "
+                         f"{cfg.block_size}; rebuild the corpus or lower --block-size")
+    base_info = {"step": base.get("step"), "phase": base.get("phase", "pretrain"),
+                 "best_val": base.get("best_val")}
+
     model = GPT(cfg).to(device)
     model.load_state_dict(base["model"])
-    print(f"[sft] base {args.base} step={base.get('step')} val={base.get('best_val'):.4f}")
+    _bv = base_info.get("best_val")
+    print(f"[sft] base {args.base} step={base_info.get('step')} "
+          f"val={_bv:.4f}" if isinstance(_bv, (int, float)) else
+          f"[sft] base {args.base} step={base_info.get('step')} val=None")
     del base
     torch.cuda.empty_cache()
     model.set_checkpoint_stride(STRIDES[args.checkpoint])
@@ -408,35 +714,71 @@ def main():
             save(f"{args.ckpt_dir}/interrupt.pt")
         except Exception:
             pass
+        try:            # tracker exists only after the baseline eval
+            tracker.end()
+        except Exception:
+            pass
         dash.close()
         print(f"\n[sft] interrupted at step {step}; saved interrupt.pt")
         sys.exit(130)
     signal.signal(signal.SIGINT, interrupt)
 
     @torch.no_grad()
-    def evaluate(n=12):
+    def evaluate(n=None):
         raw.eval()
+        n = args.eval_batches if n is None else n
         batches = epoch_batches(val, args.micro_tokens, __import__("random").Random(99))[:n]
-        tot, cnt = 0.0, 0
+        tot, cnt, ex = 0.0, 0, 0
         for rows, width in batches:
-            x, y, m = vb.build(rows, width)
+            x, y, m, stats = vb.build(rows, width)
             with amp:
                 lg, _ = raw(x)
             k = int(m.sum())
             if k:
                 tot += ce_loss(lg, y, m).item() * k
                 cnt += k
+            ex += stats["rows"]
         raw.train()
-        return tot / max(cnt, 1)
+        return (tot / max(cnt, 1)), ex, cnt
+
+    # --- baseline: the base checkpoint on the same fixed val batches ----------
+    # Without this "SFT helped" is an impression. With it, val_delta is a number
+    # and a run that made the model worse shows up at the first eval point.
+    val_base, _, _ = evaluate()
+    print(f"[sft] base val (masked CE) {val_base:.4f}")
+
+    bucket_counts = {w: len(idxs) for w, idxs in train.buckets.items()}
+    tracker = SftCometTracker(args, cfg, raw.num_params(), meta, base_info, total,
+                              warmup, device, val_base=val_base,
+                              bucket_counts=bucket_counts)
+    tracker.code("instruct.py")
+    tracker.asset(f"{args.data_dir}/meta.json")
+    tracker.asset(f"{args.data_dir}/tok.model")
+    tracker.metrics(0, force=True, val_loss=val_base, val_base=val_base,
+                    val_ppl=math.exp(min(val_base, 20.0)),
+                    val_examples=len(val), val_tokens=meta.get("val_tokens"))
+    tracker.text("corpus_preview@0", preview_text(train, tok, meta))
+    print(f"[sft] buckets {dict(sorted(bucket_counts.items()))} · "
+          f"steps/epoch {steps_per_epoch} · total {total}")
 
     model.train()
     opt.zero_grad(set_to_none=True)
     running = torch.zeros((), device=device)
+    ema_loss = 0.0
     nwin, micro = 0, 0
     shown, val_loss = float("nan"), None
-    vgb = vlive = vresv = 0.0
+    vgb = vlive = vresv = vpeak = 0.0
     last_v = 0.0
     probe_i = 0
+    best_at = 0
+    sup_seen = 0                    # supervised (assistant) tokens consumed
+    t_train0 = time.time()
+    t_win = t_train0                # start of the current logging window
+    t_data_win = 0.0                # seconds spent building batches this window
+    geo = {"rows": 0, "slots": 0, "valid": 0, "sup": 0}
+    # width -> [sum of batch mean CE, micro-batches]: a bucket-mix shift moves the
+    # window mean on its own, so the mean alone cannot be read as progress
+    bucket_acc = defaultdict(lambda: [0.0, 0])
 
     try:
         ep = 0
@@ -445,11 +787,18 @@ def main():
             if not batches:
                 raise SystemExit("no full batches; lower --micro-tokens")
             for rows, width in batches:
-                x, y, m = tb.build(rows, width)
+                _t0 = time.perf_counter()
+                x, y, m, stats = tb.build(rows, width)
+                t_data_win += time.perf_counter() - _t0
                 cur_width, cur_bs = width, len(rows)
+                for _k in geo:
+                    geo[_k] += stats[_k]
+                sup_seen += stats["sup"]
                 with amp:
                     logits, _ = model(x)
                 loss = ce_loss(logits, y, m) / args.accum_steps
+                bucket_acc[width][0] += float(loss.detach()) * args.accum_steps
+                bucket_acc[width][1] += 1
                 loss.backward()
                 running += loss.detach() * args.accum_steps
                 seen_examples += len(rows)
@@ -461,7 +810,14 @@ def main():
                 lr = get_lr(step, warmup, total, args.lr, args.lr / 10)
                 for g in opt.param_groups:
                     g["lr"] = lr
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                will_log = (nwin + 1) >= args.log_every or (step + 1) == total
+                want_layers = ((step + 1) % args.comet_layer_every == 0
+                               or step + 1 == total)
+                # grads must be read before the optimizer consumes them; 30 small
+                # reductions on logged windows only is far under 1% of a step
+                layer_grads = (layer_norms(raw, "grad")
+                               if (will_log and want_layers) else {})
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
                 step += 1
@@ -469,44 +825,135 @@ def main():
 
                 if nwin >= args.log_every or step == total:
                     # running holds accum_steps masked means per optimizer step
-                    shown = (running / (nwin * args.accum_steps)).item()
+                    n = nwin
+                    now = time.time()
+                    dt = max(now - t_win, 1e-6)
+                    shown = (running / (n * args.accum_steps)).item()
+                    ema_loss = shown if ema_loss == 0 else 0.9 * ema_loss + 0.1 * shown
                     running.zero_(); nwin = 0
                     dash.hist.append(shown)
-                    now = time.time()
                     if now - last_v >= 5.0:
                         free_b, total_b = torch.cuda.mem_get_info()
                         vgb = (total_b - free_b) / 1e9
                         vlive = torch.cuda.memory_allocated() / 1e9
                         vresv = torch.cuda.memory_reserved() / 1e9
+                        vpeak = torch.cuda.max_memory_allocated() / 1e9
                         last_v = now
+                    slots = max(geo["slots"], 1)
+                    tracker.metrics(
+                        step,
+                        loss=shown, loss_ema=ema_loss,
+                        ppl=math.exp(min(shown, 20.0)),
+                        lr=lr, lr_frac=lr / args.lr,
+                        grad_norm=float(grad_norm),
+                        step_s=dt / max(n, 1),
+                        data_ms=1000.0 * t_data_win / max(n, 1),
+                        tok_per_s=geo["slots"] / dt,
+                        valid_tok_per_s=geo["valid"] / dt,
+                        sup_tok_per_s=geo["sup"] / dt,
+                        examples_per_s=geo["rows"] / dt,
+                        tokens=step * args.micro_tokens * args.accum_steps,
+                        sup_tokens=sup_seen,
+                        examples=seen_examples,
+                        epoch=seen_examples / max(len(train), 1),
+                        progress=step / total,
+                        wall_h=(now - t_train0) / 3600.0,
+                        vram_gb=vgb, vram_live=vlive, vram_reserved=vresv,
+                        vram_peak=vpeak, vram_frac=(vgb / vtotal if vtotal else 0.0),
+                        batch_width=cur_width, batch_rows=cur_bs,
+                        pad_frac=1.0 - geo["valid"] / slots,
+                        sup_frac=geo["sup"] / slots,
+                        best_val=(best if best != float("inf") else None),
+                        best_step=(best_at or None),
+                    )
+                    if tracker.on:
+                        tracker.layer_series(
+                            step, "loss_by_bucket",
+                            {str(w): v[0] / v[1] for w, v in bucket_acc.items()})
+                        if layer_grads:
+                            tracker.layer_series(step, "grad_norm_by_layer", layer_grads)
+                            tracker.hist(step, "grad_norm_layers", layer_grads.values())
+                            tracker.layer_series(step, "weight_norm_by_layer",
+                                                 layer_norms(raw, "w"))
+                    bucket_acc = defaultdict(lambda: [0.0, 0])
+                    t_win = now
+                    t_data_win = 0.0
+                    geo = {"rows": 0, "slots": 0, "valid": 0, "sup": 0}
+
                     if step % args.eval_every == 0 or step == total:
-                        val_loss = evaluate()
-                        if val_loss < best:
-                            best = val_loss
+                        _t_eval = time.time()
+                        val_loss, val_ex, val_sup = evaluate()
+                        improved = val_loss < best
+                        if improved:
+                            best, best_at = val_loss, step
                             save(best_path)
                         save(last_path)
                         probe = PROBES[probe_i % len(PROBES)]
                         probe_i += 1
-                        dash.sample = f"{probe}  ->  {respond(raw, tok, probe, device)}"
+                        answer = respond(raw, tok, probe, device)
+                        dash.sample = f"{probe}  ->  {answer}"
+                        # eval points always land: they are the curve that matters
+                        tracker.metrics(
+                            step, force=True,
+                            val_loss=val_loss,
+                            val_ppl=math.exp(min(val_loss, 20.0)),
+                            val_delta=val_loss - val_base,
+                            best_val=best, best_step=best_at,
+                            val_gap=(val_loss - shown) if shown == shown else None,
+                            eval_ms=1000.0 * (time.time() - _t_eval),
+                            eval_batches=args.eval_batches,
+                            eval_examples=val_ex, eval_sup_tokens=val_sup,
+                            improved=1.0 if improved else 0.0,
+                        )
+                        tracker.text(f"sample@{step}",
+                                     f"PROMPT: {probe}\n\nANSWER:\n{answer}")
                         torch.cuda.empty_cache()
                     dash.draw(step, shown, val_loss, best, lr, seen_examples,
                               vgb, vlive, vresv, vtotal, cur_width, cur_bs)
                     if not dash.enabled:
                         print(f"step {step}/{total} loss {shown:.4f} "
-                              f"val {val_loss if val_loss else float('nan'):.4f} "
+                              f"val {val_loss if val_loss is not None else float('nan'):.4f} "
                               f"lr {lr:.2e} vram {vgb:.2f}GB", flush=True)
                 if step >= total:
                     break
             ep += 1
             if args.max_steps <= 0 and ep >= math.ceil(args.epochs):
                 break
+    except BaseException:
+        tracker.end()
+        raise
     finally:
         dash.close()
 
     save(f"{args.ckpt_dir}/final.pt")
+    # --- what the run ended with, one row per quantity -----------------------
+    summary = {
+        "final_step": step,
+        "best_val": best if best != float("inf") else None,
+        "best_step": best_at or None,
+        "val_final": val_loss,
+        "val_base": val_base,
+        "val_delta": (val_loss - val_base) if val_loss is not None else None,
+        "wall_h": (time.time() - t_train0) / 3600.0,
+        "examples": seen_examples,
+        "tokens": step * args.micro_tokens * args.accum_steps,
+        "sup_tokens": sup_seen,
+        "epochs_done": seen_examples / max(len(train), 1),
+        "vram_peak": vpeak,
+    }
+    tracker.metrics(step, force=True,
+                    **{k: v for k, v in summary.items() if v is not None})
+    os.makedirs(args.ckpt_dir, exist_ok=True)
+    with open(os.path.join(args.ckpt_dir, "sft_summary.json"), "w") as f:
+        json.dump({k: (float(v) if isinstance(v, (int, float)) else v)
+                   for k, v in summary.items()}, f, indent=2)
+    tracker.asset(os.path.join(args.ckpt_dir, "sft_summary.json"))
+    probes = [f"PROMPT: {p}\nANSWER:\n{respond(raw, tok, p, device)}" for p in PROBES]
+    tracker.text("final_probes", "\n\n".join(probes))
+    tracker.end()
     print(f"\n[sft] done. steps={step} best val={best:.4f} -> {best_path}")
-    for probe in PROBES:
-        print(f"  {probe}\n    {respond(raw, tok, probe, device)}")
+    for line in probes:
+        print("  " + line.replace("\n", " "))
 
 
 if __name__ == "__main__":
