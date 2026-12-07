@@ -15,6 +15,7 @@ The tokenizer is COPIED from pretraining, never retrained: new piece ids would
 invalidate every pretrained embedding row.
 """
 import argparse
+import itertools
 import json
 import os
 import random
@@ -47,8 +48,13 @@ SOURCES = [
          schema="messages", cap=30_000, weight=1, enabled=True, system="fold",
          note="Best general instruction source here. Multi-turn messages. Long entries "
               "are dropped by the token filter, which biases toward short tasks."),
-    dict(name="dailydialog", repo="ConvLab/dailydialog", config=None, split="train",
+    # ConvLab/dailydialog is a dataset *script*, and datasets>=4 removed script
+    # support: it now dies with "I/O operation on closed file" after yielding
+    # nothing. OpenRL's mirror is the same corpus as parquet with the same
+    # dialog/active/emotion columns, so the schema handler below is unchanged.
+    dict(name="dailydialog", repo="OpenRL/daily_dialog", config=None, split="train",
          schema="dailydialog", cap=9_000, weight=1, enabled=True, system="drop",
+         alt_repos=["ConvLab/dailydialog", "kmyoo/dailydialog-tiny"],
          note="Human-written everyday dialogue. This is what teaches natural greeting "
               "and small-talk register, which web text does not contain."),
     dict(name="sciq", repo="allenai/sciq", config=None, split="train",
@@ -343,8 +349,23 @@ def main():
             if s.get("local"):
                 rows = (json.loads(l) for l in open(lyra_path, encoding="utf-8") if l.strip())
             else:
-                rows = iter(load_dataset(s["repo"], name=s.get("config"),
-                                         split=s["split"], streaming=True))
+                # A script-based dataset loads fine and then dies on the first row
+                # (datasets>=4 dropped script support), so the probe has to pull one
+                # row before declaring the repo usable.
+                rows, last_err = None, None
+                for repo in [s["repo"]] + list(s.get("alt_repos") or []):
+                    try:
+                        cand = iter(load_dataset(repo, name=s.get("config"),
+                                                 split=s["split"], streaming=True))
+                        first = next(cand)
+                        rows = itertools.chain([first], cand)
+                        if repo != s["repo"]:
+                            print(f"[{name}] primary repo unusable, reading {repo}")
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_err = exc
+                if rows is None:
+                    raise last_err
             for row in tqdm(rows, desc=name, unit="ex"):
                 if kept >= s["cap"]:
                     break
