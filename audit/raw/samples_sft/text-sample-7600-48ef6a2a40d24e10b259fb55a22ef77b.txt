@@ -1,0 +1,4 @@
+PROMPT: What is the capital of France?
+
+ANSWER:
+The capital of France is known as Paris.

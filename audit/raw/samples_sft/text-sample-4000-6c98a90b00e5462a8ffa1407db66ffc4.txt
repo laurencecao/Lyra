@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is a force that acts between all objects and particles. In one sentence, you can explain how gravity works by explaining the Earth's gravity and the Moon's gravity, as well as other astronomical factors.

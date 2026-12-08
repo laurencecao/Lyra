@@ -1,0 +1,4 @@
+PROMPT: Hello!
+
+ANSWER:
+Hello there, I'm here to help. Can you tell me what is the difference between a phone number and a phone number as a general rule, and if you may have any other questions?

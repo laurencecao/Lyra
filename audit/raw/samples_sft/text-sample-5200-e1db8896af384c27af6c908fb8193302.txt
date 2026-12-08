@@ -1,0 +1,4 @@
+PROMPT: What is the capital of France?
+
+ANSWER:
+Paris is the largest city in France. It has about 130,000 people and is the center of the country.

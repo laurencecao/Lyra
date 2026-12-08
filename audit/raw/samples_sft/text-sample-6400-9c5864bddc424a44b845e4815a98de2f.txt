@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is a force that pulls objects toward Earth's center, deflecting them and making them fall towards the ground. In your sentence, it describes how an object falls because of the gravitational forces acting on it by the other object.

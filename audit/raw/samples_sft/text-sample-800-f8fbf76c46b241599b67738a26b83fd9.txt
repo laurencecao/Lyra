@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is the force that keeps an object at rest or in a state of equilibrium. In a closed system, gravity acts between two objects. Gravity is the force that prevents an object from falling to Earth's surface. Gravity causes the object to fall toward the ground. Gravity also helps to keep an object moving forward in a straight line.

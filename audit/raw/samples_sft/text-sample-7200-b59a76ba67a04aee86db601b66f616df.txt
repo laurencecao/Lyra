@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+gravity is a force of attraction between objects that depends on the object's mass and shape. In everyday life, gravity makes things fall to the ground because all objects have the same mass. But Earth has an atmosphere, and it Gravity affects only the massive objects. It doesn't change how objects move.

@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is a force of attraction between two objects, resulting from the presence of mass and energy. It acts over a distance due to the gravitational force, which I mentioned earlier. The strength of the gravitational force depends on two main factors: the mass of the objects and their distance apart. In general, as the masses of two objects increases, the difference in gravity between them gets less and less significant, allowing for easier acceleration. However, if the masses are not equal or have opposite signs (e.g., an object is heavier

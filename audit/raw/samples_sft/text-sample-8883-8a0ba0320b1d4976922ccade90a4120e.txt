@@ -1,0 +1,15 @@
+PROMPT: Hello!
+ANSWER:
+Hello there! How may I help you today?
+
+PROMPT: What is the capital of France?
+ANSWER:
+The capital of France isouter.
+
+PROMPT: Who are you?
+ANSWER:
+I’m Lyra, a text language model with about 326 million parameters.
+
+PROMPT: Explain gravity in one sentence.
+ANSWER:
+Gravity is a force that pulls objects downward, deforming space and time. In one sentence, it describes how the Earth's gravity affects the motion of planets and other celestial bodies.

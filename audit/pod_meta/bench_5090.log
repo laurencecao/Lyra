@@ -1,0 +1,20 @@
+[gpu] NVIDIA GeForce RTX 5090  33.7 GB  sm_120  torch 2.11.0+cu128 cu12.8
+
+[bench] NVIDIA GeForce RTX 5090  free now 33.2 GB, usable budget 30.5 GB (other processes count against it; --bench-budget-gb overrides)
+ batch       ckpt      tok/s   peak GB  note
+----------------------------------------------------
+     8       none     60,525     13.90  ok
+    16       none     64,344     23.22  ok
+    24       none     68,359     32.54  ok
+    32       none          -         -  OOM
+     8  selective     53,720      9.50  ok
+    16  selective     56,715     14.72  ok
+    24  selective     60,335     19.94  ok
+    32  selective     65,269     25.16  ok
+     8       full     49,882      6.29  ok
+----------------------------------------------------
+Fastest row inside 30.5 GB: batch 32 ckpt selective (65,269 tok/s at 25.16 GB).
+  --batch-size 32 --checkpoint selective --accum-steps 1
+  Keep tokens/step at 32,768 when changing the batch; that is what keeps the LR and the step count comparable.
+
+BENCH_DONE

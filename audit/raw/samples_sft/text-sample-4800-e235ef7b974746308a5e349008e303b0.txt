@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is the force of attraction between all objects, especially the ground and the atmosphere. An object at the center of a mass that has been moved along with the motion of the rest of the mass will experience the same force as the original object, but it will have different forces depending on its distance from the center. This difference in forces is called gravity. In one sentence, it is stated that gravity occurs because all objects in the universe are moving away from each other.

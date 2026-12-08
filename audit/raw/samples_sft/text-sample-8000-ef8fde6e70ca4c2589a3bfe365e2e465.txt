@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is a force that makes objects fall toward the ground. In your left hand, when you hold yourarm out to the side of your body, it takes up some distance because the arm is attracted to your body. This is due to the action of gravity on your body and the object you are holding.

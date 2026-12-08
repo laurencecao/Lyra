@@ -1,0 +1,4 @@
+PROMPT: What is the capital of France?
+
+ANSWER:
+Paris The capital of France is Paris. It is the European capital. Paris has a population of around 300,000 people, more than double the number in the US.

@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is a force that pulls objects towards each other. In this example, the object is an object and the object is always falling towards it.

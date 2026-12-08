@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is the force of attraction between all objects. It is a fundamental force in the universe, governed by the physical laws that govern matter and energy at the subatomic level. In one sentence, you could say that gravity causes everything to fall toward the ground as it enters a new position after being accelerated or deflected.

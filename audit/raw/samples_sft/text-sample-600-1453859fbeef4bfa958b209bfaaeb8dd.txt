@@ -1,0 +1,4 @@
+PROMPT: Who are you?
+
+ANSWER:
+I am Lyra, a 326M parameter model. My goal is to provide accurate and context-aware responses in a variety of prompts or questions that users can input, such as "What's the weather for today?" or "What do you need to buy?" You have a clear goal in mind, so I will be providing them with a prompt or question to help them find the correct answers.

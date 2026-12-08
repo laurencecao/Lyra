@@ -1,0 +1,4 @@
+PROMPT: Hello!
+
+ANSWER:
+What's the weather today?

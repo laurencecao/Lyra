@@ -1,0 +1,4 @@
+PROMPT: Who are you?
+
+ANSWER:
+I am an AI language model that can help provide answers to questions. Please paste the text into my context window or use a search engine to look up relevant information about you.

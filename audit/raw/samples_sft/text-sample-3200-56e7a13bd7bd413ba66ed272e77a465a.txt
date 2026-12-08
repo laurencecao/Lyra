@@ -1,0 +1,4 @@
+PROMPT: Explain gravity in one sentence.
+
+ANSWER:
+Gravity is a force that depends on two objects' mass and distance from each other. It is a fundamental force in the universe, but it is not just some random happenrence. In fact, gravity is a complex force with many different properties. For example, it can cause the Sun to change course, which affects Earth's climate. It can also cause the Moon to fall back to the Earth, which affects our weather. Gravity is a force that every object in its environment needs to overcome for its motion to be possible.

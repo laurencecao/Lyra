@@ -1,0 +1,4 @@
+PROMPT: What is the capital of France?
+
+ANSWER:
+The city of Washington, D.C., is the largest city in the United States and was capital of the United States from 1780 to 1822. It is located at the headwaters of the Puget Sound and the Pacific Ocean.

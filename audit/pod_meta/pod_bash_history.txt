@@ -1,0 +1,49 @@
+ssh-keygen 
+vi ~/.ssh/authorized_keys
+exit
+tmux
+apt install tmux
+tmux
+exit
+pip install wandb
+wandb login
+pip install comet-ml 
+comet login 
+ls -tlr
+pwd
+df -h
+ls -tlr
+ls
+cd lyra/
+ls
+du -sh .
+ls -l datasets/
+ls -l datasets/pretrain/
+exit
+ls -l
+du -sh lyra/
+exit
+du -sh lyra/
+exit
+du -sh lyra
+ls -l lyra/datasets/pretrain/
+ls -tlr
+tail setup_lyra.log 
+exit
+du -sh lyra
+top
+du -sh lyra
+ls -l lyra/datasets/pretrain/
+du -sh lyra/*
+cd lyra
+du -sh *
+ls -la
+du -sh .venv
+exit
+ls -tlr
+ps -ef
+ps -ef |grep python
+top
+exit
+top
+exit

@@ -1,0 +1,4 @@
+PROMPT: What is the capital of France?
+
+ANSWER:
+Paris The capital of France is Madrid, which was founded by King Louis XIV in 1546. It is situated near the European sea on the River Seine. The city had a rich history as a center for trade and culture. It has a rich cultural heritage, including the beautiful cathedral of Notre Dame de Paris and the famous Champs-Elyseesque Basilica. The city was founded by a group of noblemen known as the "Bourbons" who were descendants of France's king
